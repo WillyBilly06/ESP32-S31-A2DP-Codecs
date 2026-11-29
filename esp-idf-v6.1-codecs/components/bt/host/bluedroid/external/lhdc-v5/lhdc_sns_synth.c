@@ -1,3 +1,4 @@
+/* Modified AOSP-derived mathematical portions: see AOSP-NOTICE.md. */
 #include "lhdc_sns_synth.h"
 #include "lhdc_diag_config.h"
 #include "lhdc_bit_reader.h"
@@ -83,60 +84,35 @@ static float sns_band_gain(int32_t sf)
     if (idx >= (int)(sizeof(LHDC_POW2_MANT) / sizeof(int32_t)))
         idx = (int)(sizeof(LHDC_POW2_MANT) / sizeof(int32_t)) - 1;
     /* LHDC_POW2_MANT values are < 2^24 so the float cast is exact. */
-    return (float)LHDC_POW2_MANT[idx] * scale;
+    /* process.rs lhdc_freq_shift_apply_encode truncates to signed Q26.
+     * Invert the effective fixed-point multiplier, not its unfloored precursor.
+     * Rust float-to-i32 conversion saturates (not wrapping) above INT32_MAX. */
+    float fixed=(float)LHDC_POW2_MANT[idx]*scale*0x1p26f;
+    int32_t q26=fixed>=0x1p31f ? INT32_MAX : (int32_t)fixed;
+    return (float)q26*0x1p-26f;
 }
 
-/* floor division matching Python's // (for negative numerators). 32-bit: the
- * only caller passes a sum of <=32 small scale-factors and n<=32, which fit in
- * int32 with huge margin, so this uses the ESP32's HARDWARE 32-bit divide
- * instead of the software __divdi3 64-bit routine. */
-static int sns_floordiv(int32_t a, int32_t b)
-{
-    int32_t q = a / b, r = a % b;
-    if (r != 0 && ((a < 0) != (b < 0))) q--;
-    return (int)q;
-}
-
-/*
- * sns_encode post-processing (0xd5b64..0xd5d8c), validated bit-exact in the
- * Python reference (tools/sns_synth.py post_smooth): mean removal, then a 4-tap
- * sliding smoothing, then clamp to [-2560, 1024]. The decoder MUST apply this to
- * the adsq reconstruction before using sf as the SNS envelope — otherwise the sf
- * has a large DC offset and the wrong shape, leaving the spectrum whitened
- * (audible as noise with the right rhythm but no pitch).
- */
+/* AOSP enc/process.rs: fixed reciprocal mean, exact edge smoothing,
+ * clamp BEFORE negation. n is 24 or 32 in the supported configurations. */
 static void sns_post_smooth(int32_t *sf, int n)
 {
-    int32_t total = 0;
-    for (int i = 0; i < n; i++) total += sf[i];
-    int mean = sns_floordiv(total + (total >= 0 ? (n >> 1) : -(n >> 1)), n);
-
-    int32_t s[LHDC_DEC_MAX_SFB];
-    int32_t out[LHDC_DEC_MAX_SFB];
-    for (int i = 0; i < n; i++) { s[i] = sf[i] - mean; out[i] = s[i]; }
-
-    if (n >= 2) {
-        int acc = s[0] + s[1] + (n > 2 ? s[2] : 0) + (n > 3 ? s[3] : 0);
-        out[1] = (acc + 2) >> 2;
-    }
-    if (n >= 5) {
-        int acc = s[0] + s[1] + s[2] + s[3];
-        for (int i = 0; i < n - 3; i++) {
-            acc = acc - s[i] + ((i + 4 < n) ? s[i + 4] : 0);
-            if (i + 2 < n) out[i + 2] = (acc + 2) >> 2;
-        }
-    }
-    /*
-     * The encoder NEGATES the smoothed envelope, then clamps to [-2560, 1024]
-     * (verified bit-exact against liblhdcv5.so sns_encode post-processing:
-     * recon -> mean-removal -> 4-tap smoothing -> negate -> clamp = sf_out, the
-     * exact array passed to sns_apply). The clamp MUST follow the negation.
-     */
-    for (int i = 0; i < n; i++) {
-        int v = -out[i];
-        if (v < -2560) v = -2560;
-        if (v > 1024) v = 1024;
-        sf[i] = v;
+    int32_t sum=0, in[LHDC_DEC_MAX_SFB], out[LHDC_DEC_MAX_SFB];
+    for(int i=1;i<n;i++) sum+=sf[i];
+    int32_t inv=(int32_t)((INT64_C(1)<<31)/n);
+    int32_t mean=(int32_t)((-(int64_t)sum*inv)>>31);
+    in[0]=mean;
+    for(int i=1;i<n;i++) in[i]=sf[i]+mean;
+    out[0]=in[0];
+    int32_t total=in[0]+in[1]+in[2]+in[3];
+    out[1]=(total+2)>>2;
+    int i=2;
+    for(;i<n-2;i++) { total+=in[i+2]-in[i-2]; out[i]=(total+2)>>2; }
+    total-=in[i-2];
+    out[i]=(int32_t)(((int64_t)total*715827882)>>31); i++;
+    out[i]=in[i-1];
+    for(i=0;i<n;i++) {
+        int v=out[i]; if(v < -2560) v=-2560; if(v>1024) v=1024;
+        sf[i]=-v;
     }
 }
 
@@ -215,7 +191,7 @@ lhdc_dec_ret_t lhdc_sns_decode_params(lhdc_dec_bit_reader_t *br,
                                         lhdc_dec_sns_params_t *params,
                                         int num_sfb)
 {
-    if (num_sfb < 1 || num_sfb > LHDC_DEC_MAX_SFB) {
+    if (num_sfb < 4 || num_sfb > LHDC_DEC_MAX_SFB) {
         return LHDC_DEC_BITSTREAM_ERROR;
     }
 
