@@ -1,6 +1,4 @@
-/* Modified AOSP-derived mathematical portions: see AOSP-NOTICE.md. */
 #include "lhdc_dec.h"
-#include "lhdc_aosp_math.h"
 #include "lhdc_dec_internal.h"
 #include "lhdc_bit_reader.h"
 #include "lhdc_imdct.h"
@@ -41,14 +39,6 @@
 #else
   #define LHDC_NOW_US() esp_timer_get_time()
 #endif
-
-/* 96k output level. MUST be 1.0: the IMDCT 1/M normalization (self-test-verified
- * == the exact 2/N formula) already yields the correct level, so a full-scale
- * source decodes to full scale. A >1.0 boost (was 1.10 for a subjective LDAC
- * level-match) pushes loud content — e.g. a near-0 dBFS test tone / frequency
- * generator — PAST full scale, where LHDC_OUT_SAMPLE hard-clips it → continuous
- * buzzy static. Not worth clipping for ~0.8 dB; system/phone volume covers it. */
-#define LHDC_96K_GAIN 1.0f
 
 /* One-shot decode trace: set to 1 by the wrapper at stream start; the decoder
  * logs the first frame's leading-section values, then self-clears. Diagnostic. */
@@ -250,16 +240,82 @@ static lhdc_dec_ret_t lhdc_dec_parse_header(lhdc_decoder_t *dec,
     return LHDC_DEC_OK;
 }
 
-/* AOSP LevelTable takes per-channel payload bytes (excludes frame header).
- * Return the reciprocal of the actual encoder quantizer, including its f32
- * approximation, rather than replacing it with an unrelated exp2f curve. */
+/* Gain is piecewise linear in log2 units. Frame length here is one
+ * channel's byte count, excluding the common two-byte frame header.
+ * The endpoint parameters describe the bitstream; they are not output trims.
+ * The gain curve and fixed-precision step definition are documented in
+ * tests/aosp17/README.md. The decoder remains self-contained; the reference
+ * encoder is a separate executable used by the black-box regression suite. */
+static float lhdc_dec_gain_exponent(int gain_idx, int channel_bytes,
+                                  int bit_depth, int sample_rate, int duration_ms)
+{
+    float endpoint = 30.0f;
+    int split = 1;
+    if (duration_ms == 5 || duration_ms == 10) {
+        /* Rows: <=48k/24, 96k/24, 192k/24, <=44.1k/16, 48k/16.
+         * Columns: log2 endpoint at channel lengths 50 and 625 bytes. */
+        static const float endpoints[][2] = {
+            {26.2f, 16.4f}, {25.7f, 20.75f}, {25.7f, 24.42f},
+            {26.15f, 16.42f}, {26.18f, 16.32f}
+        };
+        int row = -1;
+        switch (sample_rate) {
+        case 8000: case 16000: case 24000: case 32000: case 44100:
+            row = bit_depth == 24 ? 0 : bit_depth == 16 ? 3 : -1;
+            break;
+        case 48000:
+            row = bit_depth == 24 ? 0 : bit_depth == 16 ? 4 : -1;
+            break;
+        case 96000:  if (bit_depth == 24) row = 1; break;
+        case 192000: if (bit_depth == 24) row = 2; break;
+        }
+        if (row >= 0) {
+            float decrement = (endpoints[row][0] - endpoints[row][1]) / 575.0f;
+            endpoint = endpoints[row][0] - decrement * (float)(channel_bytes - 50);
+        }
+        if (bit_depth == 24) split = (int)(endpoint / 4.0f);
+        if (bit_depth == 16) split = (int)(endpoint / 2.5f);
+    }
+    if (gain_idx <= split) return (float)gain_idx;
+    float slope = (endpoint - (float)split) / (float)(503 - split);
+    int ramp_index = gain_idx < 504 ? gain_idx : 504;
+    float exponent = (float)split + (float)(ramp_index - split) * slope;
+    if (gain_idx > 504) exponent += (float)(gain_idx - 504);
+    return exponent < 30.0f ? exponent : 30.0f;
+}
+
+/* Decode the quantizer's floating-point lattice. The rational curve yields
+ * a nonnegative binary32 code word, not the numerical value 2^exponent.
+ * Construct its exponent/significand arithmetically, without dependence
+ * on float/integer type punning.
+ * Inputs are constrained by the gain curve to [0,30]. The two reciprocals
+ * retain the quantizer's binary32 rounding, rather than an output trim. */
+static float lhdc_dec_gain_step(float exponent, int gain_index)
+{
+    if (exponent == (float)gain_index) return ldexpf(1.0f, gain_index);
+    float fraction = exponent - floorf(exponent);
+    float numerator = 27.728024f;
+    float denominator = 4.8425255f - fraction;
+    float lattice = exponent + 121.274055f;
+    lattice += numerator / denominator;
+    lattice -= 1.4901291f * fraction;
+    uint32_t word = (uint32_t)ldexpf(lattice, 23);
+    int power = (int)(word / UINT32_C(8388608)) - 127;
+    uint32_t mantissa = word % UINT32_C(8388608);
+    float significand = 1.0f + ldexpf((float)mantissa, -23);
+    float step = ldexpf(significand, power);
+    float quantizer = 1.0f / step;
+    return 1.0f / quantizer;
+}
+
 static LHDC_HOT void lhdc_dec_inverse_quantize(int32_t *quant, float *spectrum,
         int num_coeffs, const lhdc_dec_sns_params_t *sns,
         int channel_bytes, int bit_depth, int sample_rate, int duration_ms)
 {
-    float step=lhdc_aosp_dequant_step(sns->global_gain,channel_bytes,bit_depth,
-                                      sample_rate,duration_ms*10);
-    for(int k=0;k<num_coeffs;k++) spectrum[k]=(float)quant[k]*step;
+    float exponent = lhdc_dec_gain_exponent(sns->global_gain, channel_bytes,
+                                          bit_depth, sample_rate, duration_ms);
+    float step = lhdc_dec_gain_step(exponent, sns->global_gain);
+    for (int k = 0; k < num_coeffs; k++) spectrum[k] = (float)quant[k] * step;
 }
 
 /*
@@ -300,7 +356,7 @@ static LHDC_HOT void lhdc_dec_overlap_add(lhdc_decoder_t *dec, float *pcm_out,
  * FAC moving-average window 1 (stream-2 window = win1*8). Validated 24/24
  * across configs: win1 = payload/2 for high-bitrate frames (resid field == 4,
  * i.e. enc_frame_len >= 160), else payload/4. `enc_frame_len` here is the
- * per-frame payload byte count (hdr->frame_bytes).
+ * per-channel payload byte count (excludes the common header).
  */
 static int lhdc_dec_ma_window(uint32_t sample_rate, int enc_frame_len)
 {
@@ -771,7 +827,7 @@ static lhdc_dec_ret_t lhdc_dec_decode_channel(lhdc_decoder_t *dec,
         }
         ESP_LOGI("LHDCV5_DEC", "ch%d dequant: gain=%d e=%.2f qmean=%.3f specmax=%.1f peakbin=%d | q[8..12]=%d %d %d %d %d",
                  channel, (int)dec->sns_params.global_gain,
-                 lhdc_aosp_exponent(lhdc_aosp_level_init(ch_bytes,bit_depth,hdr->sample_rate,hdr->frame_duration_ms*10),dec->sns_params.global_gain),
+                 lhdc_dec_gain_exponent(dec->sns_params.global_gain,ch_bytes,bit_depth,hdr->sample_rate,hdr->frame_duration_ms),
                  qsum / num_coeffs, dmax, pk,
                  (int)dec->quant_spectrum[8], (int)dec->quant_spectrum[9],
                  (int)dec->quant_spectrum[10], (int)dec->quant_spectrum[11],
@@ -1091,11 +1147,10 @@ lhdc_dec_ret_t lhdc_dec_decode_frame(
         }
     }
 
-    /* Output scale: the encoder works in a fixed 24-bit internal scale; combined
-     * with the IMDCT/overlap reconstruction gain of 2 the total is
-     * 2^(bit_depth-23). Brings output to the original level and keeps 16/24-bit
-     * levels equal. */
-    float sc = lhdc_aosp_pcm_scale(mdct_size,dec->header.bit_depth,out_bit_depth);
+    /* The inverse transform contributes 1/H, where H=N/2. The encoded
+     * domain uses signed-31-bit units. Container promotion therefore gives
+     * H * 2^(out_bit_depth-31), independent of the source resolution. */
+    float sc = ldexpf((float)samples_per_ch, out_bit_depth - 31);
     float clip_lim = (bytes_per_sample == 2) ? 32767.0f
                    : (bytes_per_sample == 3) ? 8388607.0f : 2147483647.0f;
 

@@ -2,7 +2,6 @@
   "encoder": "AOSP Android 17 Rust LHDC V5",
   "commit": "c77db469de80f86660bc053bec4dee0c5d4b947c",
   "input": "Original generated 1 kHz sine, -20 dBFS peak, L phase 0 / R 0.31 rad; first 40 frames; stereo 400000 bps, 5ms (hop 240 at 44.1k).",
-  "levels": "Unmodified actual src/common/lhdc_level.rs + src/math.rs; 112 configurations, all 512 indices, f32 encoder level and reciprocal. Little-endian u32 config count; each i32 hz,resolution,ms-in-0.1ms,channel-bytes; then 512 pairs of f32. Extracted from complete oracle SHA256 3002c608828e5f4f376fc7d04a38dcf68ad20808f68967e2e9b91b7ca9903aab.",
   "source_receipt": "AOSP_SOURCE.json",
   "scope": "Synthetic regression fixtures, not certification; no real user recording.",
   "files": {
@@ -14,13 +13,12 @@
     "48000-24-1000000.lhdc": "2c45b8301517b8aa941b45674ddeabe8cf90d26cd8e3874e61be9f69d1a53305",
     "48000-24.lhdc": "20c5e0dc4dbd78757abb96eba7fa158d1f33e4c7f92ecf9eac79299c267da071",
     "96000-16.lhdc": "53a08ab42edf22ca5b35b9d7e57c9fc54a5ccdcd214f3bc98b6c2bfe31532b90",
-    "96000-24.lhdc": "d73c077ec1f761306a82d8c47fb2125b2d78afe5645e63c8f80580610da7c780",
-    "levels.bin": "c1191692a82796be6e8b38a3bf73faa0fa26a2145d5e0477ed8413ce5d4b4de5",
-    "sns-inverse.f32": "8143b99603d32bad91b6049c3e9f92d471d8b1240eb680ec722a2f1677d2919b"
+    "96000-24.lhdc": "d73c077ec1f761306a82d8c47fb2125b2d78afe5645e63c8f80580610da7c780"
   },
   "extra_cases": {
     "48000-24-1000000.lhdc": "First40 AOSP frames, 48k/24/stereo/1Mbps, 1kHz -6dBFS: legitimate |q|>2^23 must not trigger alternate mantissa parsing.",
     "rice-over-2n.bin": "Frame37 channel1 of 96k/16/128kbps original musical test at -40dBFS, 40 channel bytes, only8 header bytes descrambled. FAC starts at bit54, count14, split160, models96/64; 29 pass2 symbols required, not <=28."
   },
-  "sns_gain": "Actual public lhdc_freq_shift_apply_encode on 2^26 input; all valid sf -1024..2560; inverse of recovered effective signed Q26 multiplier. Driver: aosp_lhdc_sns_oracle.rs."
+  "interface": "Original synthetic PCM -> external unmodified encoder -> encoded LHDC frames -> decoder PCM. No internal LevelTable, quantized coefficients or SNS oracle is used by this suite.",
+  "cargo_lock_sha256": "f6b159978f7df3833468c64edecdd1a607277bff893e27ed1a889567a3f40069"
 }

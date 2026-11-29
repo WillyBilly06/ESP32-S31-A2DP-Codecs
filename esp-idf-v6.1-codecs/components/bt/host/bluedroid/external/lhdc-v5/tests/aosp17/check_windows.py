@@ -1,19 +1,20 @@
-"""Recreate analytic binary32 flash windows from the AOSP low-overlap formula."""
+"""Check existing decoder tables against its analytic low-overlap equation."""
 from pathlib import Path
-import math,struct
+import math, re, struct
 
-def generate():
-    text=['/* AOSP 2025, Apache-2.0. Analytic 5ms synthesis windows. */']
-    f32=lambda x:struct.unpack('<f',struct.pack('<f',x))[0]
-    for n in (480,960,1920):
-        overlap=n//5;pad=n//4-overlap//2
-        edge=[f32(math.sin(math.pi/2*math.sin(math.pi/2*(i+.5)/overlap)**2)) for i in range(overlap)]
-        values=[0.0]*pad+edge+[1.0]*(n-2*pad-2*overlap)+edge[::-1]+[0.0]*pad
-        text.append('static const float LHDC_WIN_%d[%d] = {'%(n,n))
-        for i in range(0,n,8):text.append('    '+', '.join(x.hex()+'f' for x in values[i:i+8])+',')
-        text.append('};')
-    return '\n'.join(text)+'\n'
-if __name__=='__main__':
-    expected=(Path(__file__).resolve().parents[2]/'lhdc_aosp_windows.h').read_text()
-    assert expected==generate(),'Window constants differ from analytic generator'
-    print('PASS analytic windows: 480/960/1920, exact binary32 constants')
+def check(codec):
+    text=(codec/'lhdc_tables.c').read_text(encoding='utf-8')
+    for length in (480,960,1920):
+        match=re.search(r'LHDC_WIN_%d\[%d\]\s*=\s*\{(.*?)\};'%(length,length),text,re.S)
+        assert match, ('Missing window',length)
+        values=[float.fromhex(v.strip().removesuffix('f')) for v in match[1].split(',') if v.strip()]
+        width=length//5; padding=length//4-width//2
+        assert len(values)==length and values==values[::-1]
+        for i,actual in enumerate(values):
+            j=min(i,length-1-i)-padding
+            expected=0.0 if j<0 else 1.0 if j>=width else math.sin(math.pi/2*math.sin(math.pi/2*(j+.5)/width)**2)
+            assert struct.pack('<f',actual)==struct.pack('<f',expected),(length,i)
+        error=max(abs(values[i]**2+values[i+length//2]**2-1) for i in range(length//2))
+        assert error<1.3e-7,(length,error)
+        print('PASS window',length,'equation/symmetry, PB error',error)
+if __name__=='__main__':check(Path(__file__).resolve().parents[2])

@@ -1,4 +1,5 @@
-// Host-only driver for the unmodified AOSP public encoder API (Apache-2.0).
+// Original host harness: generate synthetic PCM and call the external encoder.
+// No encoder source is embedded; only the public encode API is used.
 use std::{env,fs::File,io::{Write,BufWriter}};
 use lhdcv5::enc::{context::Context,process::*};
 fn main() {

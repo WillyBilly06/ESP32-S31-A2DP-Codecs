@@ -3,36 +3,36 @@
 #include "lhdc_dec.h"
 #include "lhdc_bit_reader.h"
 #include "lhdc_entropy_dec.h"
-#include <assert.h>
+#include "test_check.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
 static void check(unsigned rate,unsigned bits,unsigned br,int db){
     char path[256];snprintf(path,sizeof path,br==400000?FIXTURE_DIR "/%u-%u.lhdc":FIXTURE_DIR "/%u-%u-1000000.lhdc",rate,bits);
-    FILE*f=fopen(path,"rb");assert(f);
+    FILE*f=fopen(path,"rb");CHECK(f);
     lhdc_dec_config_t cfg={.sample_rate=rate,.bit_depth=bits,.frame_duration=LHDC_DEC_FRAME_5MS,.channels=2,.max_frame_bytes=2048};
-    void*ws=calloc(1,lhdc_dec_get_workspace_size(rate,LHDC_DEC_FRAME_5MS));assert(ws);lhdc_decoder_t*d=lhdc_dec_init(ws,&cfg);assert(d);
+    void*ws=calloc(1,lhdc_dec_get_workspace_size(rate,LHDC_DEC_FRAME_5MS));CHECK(ws);lhdc_decoder_t*d=lhdc_dec_init(ws,&cfg);CHECK(d);
     uint8_t frame[4096];int32_t pcm[3840];double energy[2]={0},sum[2]={0},cosum[2]={0},ss=0,cc=0,sc=0;unsigned frames=0,count=0,total=0;
     while(fread(frame,1,2,f)==2){
-        unsigned n=((frame[0]|frame[1]<<8)&1023)*2+2;assert(n<=sizeof frame);assert(fread(frame+2,1,n-2,f)==n-2);
+        unsigned n=((frame[0]|frame[1]<<8)&1023)*2+2;CHECK(n<=sizeof frame);CHECK(fread(frame+2,1,n-2,f)==n-2);
         size_t used=0;uint32_t generated=0;lhdc_dec_frame_info_t info={0};
-        assert(lhdc_dec_decode_frame(d,frame,n,pcm,1920,&used,&generated,&info)==LHDC_DEC_OK);
-        assert(used==n&&generated==240*(rate<=48000?1:rate/48000)&&info.bit_depth==(bits==24?32:16));
+        CHECK(lhdc_dec_decode_frame(d,frame,n,pcm,1920,&used,&generated,&info)==LHDC_DEC_OK);
+        CHECK(used==n&&generated==240*(rate<=48000?1:rate/48000)&&info.bit_depth==(bits==24?32:16));
         for(unsigned i=0;i<generated;i++,total++)if(frames>=10){
             double phase=6.283185307179586*1000*total/rate,sv=sin(phase),cv=cos(phase);ss+=sv*sv;cc+=cv*cv;sc+=sv*cv;count++;
             for(unsigned ch=0;ch<2;ch++){
                 double v=bits==16?((int16_t*)pcm)[2*i+ch]/32768.0:pcm[2*i+ch]/2147483648.0;
-                assert(isfinite(v)&&fabs(v)<.9);energy[ch]+=v*v;sum[ch]+=v*sv;cosum[ch]+=v*cv;
+                CHECK(isfinite(v)&&fabs(v)<.9);energy[ch]+=v*v;sum[ch]+=v*sv;cosum[ch]+=v*cv;
             }
         }frames++;
     }
-    assert(frames==40&&count);fclose(f);free(ws);
+    CHECK(frames==40&&count);fclose(f);free(ws);
     for(unsigned ch=0;ch<2;ch++){
         double det=ss*cc-sc*sc,a=(sum[ch]*cc-cosum[ch]*sc)/det,b=(cosum[ch]*ss-sum[ch]*sc)/det;
         double gain=20*log10(hypot(a,b)/pow(10.0,db/20.0)),coherence=(a*sum[ch]+b*cosum[ch])/energy[ch];
         printf("AOSP %u/%u channel%u gain=%+.6f dB coherence=%.8f\n",rate,bits,ch,gain,coherence);
-        assert(fabs(gain)<.03&&coherence>.9999);
+        CHECK(fabs(gain)<.03&&coherence>.9999);
     }
 }
 int main(void){unsigned rates[]={44100,48000,96000,192000};for(unsigned i=0;i<4;i++)for(unsigned b=16;b<=24;b+=8)check(rates[i],b,400000,-20);check(48000,24,1000000,-6);puts("PASS pinned AOSP encoder frames: both channels, 16/24-bit, four rates; not RF/hardware acceptance");return 0;}

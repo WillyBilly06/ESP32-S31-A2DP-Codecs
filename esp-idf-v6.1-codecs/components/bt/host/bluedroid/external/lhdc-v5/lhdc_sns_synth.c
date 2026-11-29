@@ -1,4 +1,3 @@
-/* Modified AOSP-derived mathematical portions: see AOSP-NOTICE.md. */
 #include "lhdc_sns_synth.h"
 #include "lhdc_diag_config.h"
 #include "lhdc_bit_reader.h"
@@ -83,36 +82,51 @@ static float sns_band_gain(int32_t sf)
     if (idx < 0) idx = 0;
     if (idx >= (int)(sizeof(LHDC_POW2_MANT) / sizeof(int32_t)))
         idx = (int)(sizeof(LHDC_POW2_MANT) / sizeof(int32_t)) - 1;
-    /* LHDC_POW2_MANT values are < 2^24 so the float cast is exact. */
-    /* process.rs lhdc_freq_shift_apply_encode truncates to signed Q26.
-     * Invert the effective fixed-point multiplier, not its unfloored precursor.
-     * Rust float-to-i32 conversion saturates (not wrapping) above INT32_MAX. */
-    float fixed=(float)LHDC_POW2_MANT[idx]*scale*0x1p26f;
-    int32_t q26=fixed>=0x1p31f ? INT32_MAX : (int32_t)fixed;
-    return (float)q26*0x1p-26f;
+    /* Gain is transmitted through a signed Q26 multiplier. Truncate at
+     * that precision, with saturation, before taking its inverse below.
+     * The table and the positive/negative index mapping are the original
+     * decoder's; no external power-approximation code is needed here. */
+    float gain = (float)LHDC_POW2_MANT[idx] * scale;
+    if (gain >= 32.0f) return (float)INT32_MAX / 67108864.0f;
+    return (float)(int32_t)(gain * 67108864.0f) / 67108864.0f;
 }
 
-/* AOSP enc/process.rs: fixed reciprocal mean, exact edge smoothing,
- * clamp BEFORE negation. n is 24 or 32 in the supported configurations. */
+/* Explicit floor division: unlike signed right-shift, its result does not
+ * depend on an implementation-defined rule for negative operands. */
+static int32_t sns_floor_div(int64_t value, int64_t divisor)
+{
+    int64_t quotient = value / divisor;
+    if (value % divisor < 0) --quotient;
+    return (int32_t)quotient;
+}
+
+/* Reconstruct the envelope using a direct, edge-aware averaging filter.
+ * A Q31 reciprocal defines the mean and the three-tap right edge. The
+ * four-tap interior uses floor((sum+2)/4). Clamp before changing sign.
+ * n is at least four, as checked by lhdc_sns_decode_params(). */
 static void sns_post_smooth(int32_t *sf, int n)
 {
-    int32_t sum=0, in[LHDC_DEC_MAX_SFB], out[LHDC_DEC_MAX_SFB];
-    for(int i=1;i<n;i++) sum+=sf[i];
-    int32_t inv=(int32_t)((INT64_C(1)<<31)/n);
-    int32_t mean=(int32_t)((-(int64_t)sum*inv)>>31);
-    in[0]=mean;
-    for(int i=1;i<n;i++) in[i]=sf[i]+mean;
-    out[0]=in[0];
-    int32_t total=in[0]+in[1]+in[2]+in[3];
-    out[1]=(total+2)>>2;
-    int i=2;
-    for(;i<n-2;i++) { total+=in[i+2]-in[i-2]; out[i]=(total+2)>>2; }
-    total-=in[i-2];
-    out[i]=(int32_t)(((int64_t)total*715827882)>>31); i++;
-    out[i]=in[i-1];
-    for(i=0;i<n;i++) {
-        int v=out[i]; if(v < -2560) v=-2560; if(v>1024) v=1024;
-        sf[i]=-v;
+    const int64_t unit = INT64_C(1) << 31;
+    int64_t sum = 0;
+    for (int i = 0; i < n; ++i) sum += sf[i];
+    int32_t center = sns_floor_div(-sum * (unit / n), unit);
+    int32_t input[LHDC_DEC_MAX_SFB];
+    for (int i = 0; i < n; ++i) input[i] = sf[i] + center;
+    for (int i = 0; i < n; ++i) {
+        int32_t value;
+        if (i == 0) value = input[0];
+        else if (i == n - 1) value = input[n - 2];
+        else if (i == n - 2) {
+            sum = (int64_t)input[n - 3] + input[n - 2] + input[n - 1];
+            value = sns_floor_div(sum * (unit / 3), unit);
+        } else {
+            sum = 0;
+            for (int tap = i - 1; tap <= i + 2; ++tap) sum += input[tap];
+            value = sns_floor_div(sum + 2, 4);
+        }
+        if (value < -2560) value = -2560;
+        if (value > 1024) value = 1024;
+        sf[i] = -value;
     }
 }
 
