@@ -82,61 +82,51 @@ static float sns_band_gain(int32_t sf)
     if (idx < 0) idx = 0;
     if (idx >= (int)(sizeof(LHDC_POW2_MANT) / sizeof(int32_t)))
         idx = (int)(sizeof(LHDC_POW2_MANT) / sizeof(int32_t)) - 1;
-    /* LHDC_POW2_MANT values are < 2^24 so the float cast is exact. */
-    return (float)LHDC_POW2_MANT[idx] * scale;
+    /* Gain is transmitted through a signed Q26 multiplier. Truncate at
+     * that precision, with saturation, before taking its inverse below.
+     * The table and the positive/negative index mapping are the original
+     * decoder's; no external power-approximation code is needed here. */
+    float gain = (float)LHDC_POW2_MANT[idx] * scale;
+    if (gain >= 32.0f) return (float)INT32_MAX / 67108864.0f;
+    return (float)(int32_t)(gain * 67108864.0f) / 67108864.0f;
 }
 
-/* floor division matching Python's // (for negative numerators). 32-bit: the
- * only caller passes a sum of <=32 small scale-factors and n<=32, which fit in
- * int32 with huge margin, so this uses the ESP32's HARDWARE 32-bit divide
- * instead of the software __divdi3 64-bit routine. */
-static int sns_floordiv(int32_t a, int32_t b)
+/* Explicit floor division: unlike signed right-shift, its result does not
+ * depend on an implementation-defined rule for negative operands. */
+static int32_t sns_floor_div(int64_t value, int64_t divisor)
 {
-    int32_t q = a / b, r = a % b;
-    if (r != 0 && ((a < 0) != (b < 0))) q--;
-    return (int)q;
+    int64_t quotient = value / divisor;
+    if (value % divisor < 0) --quotient;
+    return (int32_t)quotient;
 }
 
-/*
- * sns_encode post-processing (0xd5b64..0xd5d8c), validated bit-exact in the
- * Python reference (tools/sns_synth.py post_smooth): mean removal, then a 4-tap
- * sliding smoothing, then clamp to [-2560, 1024]. The decoder MUST apply this to
- * the adsq reconstruction before using sf as the SNS envelope — otherwise the sf
- * has a large DC offset and the wrong shape, leaving the spectrum whitened
- * (audible as noise with the right rhythm but no pitch).
- */
+/* Reconstruct the envelope using a direct, edge-aware averaging filter.
+ * A Q31 reciprocal defines the mean and the three-tap right edge. The
+ * four-tap interior uses floor((sum+2)/4). Clamp before changing sign.
+ * n is at least four, as checked by lhdc_sns_decode_params(). */
 static void sns_post_smooth(int32_t *sf, int n)
 {
-    int32_t total = 0;
-    for (int i = 0; i < n; i++) total += sf[i];
-    int mean = sns_floordiv(total + (total >= 0 ? (n >> 1) : -(n >> 1)), n);
-
-    int32_t s[LHDC_DEC_MAX_SFB];
-    int32_t out[LHDC_DEC_MAX_SFB];
-    for (int i = 0; i < n; i++) { s[i] = sf[i] - mean; out[i] = s[i]; }
-
-    if (n >= 2) {
-        int acc = s[0] + s[1] + (n > 2 ? s[2] : 0) + (n > 3 ? s[3] : 0);
-        out[1] = (acc + 2) >> 2;
-    }
-    if (n >= 5) {
-        int acc = s[0] + s[1] + s[2] + s[3];
-        for (int i = 0; i < n - 3; i++) {
-            acc = acc - s[i] + ((i + 4 < n) ? s[i + 4] : 0);
-            if (i + 2 < n) out[i + 2] = (acc + 2) >> 2;
+    const int64_t unit = INT64_C(1) << 31;
+    int64_t sum = 0;
+    for (int i = 0; i < n; ++i) sum += sf[i];
+    int32_t center = sns_floor_div(-sum * (unit / n), unit);
+    int32_t input[LHDC_DEC_MAX_SFB];
+    for (int i = 0; i < n; ++i) input[i] = sf[i] + center;
+    for (int i = 0; i < n; ++i) {
+        int32_t value;
+        if (i == 0) value = input[0];
+        else if (i == n - 1) value = input[n - 2];
+        else if (i == n - 2) {
+            sum = (int64_t)input[n - 3] + input[n - 2] + input[n - 1];
+            value = sns_floor_div(sum * (unit / 3), unit);
+        } else {
+            sum = 0;
+            for (int tap = i - 1; tap <= i + 2; ++tap) sum += input[tap];
+            value = sns_floor_div(sum + 2, 4);
         }
-    }
-    /*
-     * The encoder NEGATES the smoothed envelope, then clamps to [-2560, 1024]
-     * (verified bit-exact against liblhdcv5.so sns_encode post-processing:
-     * recon -> mean-removal -> 4-tap smoothing -> negate -> clamp = sf_out, the
-     * exact array passed to sns_apply). The clamp MUST follow the negation.
-     */
-    for (int i = 0; i < n; i++) {
-        int v = -out[i];
-        if (v < -2560) v = -2560;
-        if (v > 1024) v = 1024;
-        sf[i] = v;
+        if (value < -2560) value = -2560;
+        if (value > 1024) value = 1024;
+        sf[i] = -value;
     }
 }
 
@@ -215,7 +205,7 @@ lhdc_dec_ret_t lhdc_sns_decode_params(lhdc_dec_bit_reader_t *br,
                                         lhdc_dec_sns_params_t *params,
                                         int num_sfb)
 {
-    if (num_sfb < 1 || num_sfb > LHDC_DEC_MAX_SFB) {
+    if (num_sfb < 4 || num_sfb > LHDC_DEC_MAX_SFB) {
         return LHDC_DEC_BITSTREAM_ERROR;
     }
 

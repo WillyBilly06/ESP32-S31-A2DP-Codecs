@@ -1,0 +1,24 @@
+{
+  "encoder": "AOSP Android 17 Rust LHDC V5",
+  "commit": "c77db469de80f86660bc053bec4dee0c5d4b947c",
+  "input": "Original generated 1 kHz sine, -20 dBFS peak, L phase 0 / R 0.31 rad; first 40 frames; stereo 400000 bps, 5ms (hop 240 at 44.1k).",
+  "source_receipt": "AOSP_SOURCE.json",
+  "scope": "Synthetic regression fixtures, not certification; no real user recording.",
+  "files": {
+    "192000-16.lhdc": "781f7c67565cf94155796e6f76c2eb676a573130f8f8e2fd394d72d60c341552",
+    "192000-24.lhdc": "054c416f1fcf7720c52252faaf7ec72ac62ae25ed5e512999005592029b972f7",
+    "44100-16.lhdc": "1ed8050d40a587a783a8336f01e84d6f7e450847475502325559e7b1d334effc",
+    "44100-24.lhdc": "1c88e64524e1b9b5f6c60d70bc6840024194279fd053d283ea45d4c0f60108e0",
+    "48000-16.lhdc": "cec878ba3c98db6a9e44e73240a2127e02f08e0f6abaca28a4deca4b5a426c38",
+    "48000-24-1000000.lhdc": "2c45b8301517b8aa941b45674ddeabe8cf90d26cd8e3874e61be9f69d1a53305",
+    "48000-24.lhdc": "20c5e0dc4dbd78757abb96eba7fa158d1f33e4c7f92ecf9eac79299c267da071",
+    "96000-16.lhdc": "53a08ab42edf22ca5b35b9d7e57c9fc54a5ccdcd214f3bc98b6c2bfe31532b90",
+    "96000-24.lhdc": "d73c077ec1f761306a82d8c47fb2125b2d78afe5645e63c8f80580610da7c780"
+  },
+  "extra_cases": {
+    "48000-24-1000000.lhdc": "First40 AOSP frames, 48k/24/stereo/1Mbps, 1kHz -6dBFS: legitimate |q|>2^23 must not trigger alternate mantissa parsing.",
+    "rice-over-2n.bin": "Frame37 channel1 of 96k/16/128kbps original musical test at -40dBFS, 40 channel bytes, only8 header bytes descrambled. FAC starts at bit54, count14, split160, models96/64; 29 pass2 symbols required, not <=28."
+  },
+  "interface": "Original synthetic PCM -> external unmodified encoder -> encoded LHDC frames -> decoder PCM. No internal LevelTable, quantized coefficients or SNS oracle is used by this suite.",
+  "cargo_lock_sha256": "f6b159978f7df3833468c64edecdd1a607277bff893e27ed1a889567a3f40069"
+}

@@ -487,6 +487,11 @@ if(CONFIG_BT_A2DP_LHDCV5_DECODER)
         "${CMAKE_CURRENT_LIST_DIR}/external/lhdc-v5/lhdc_sns_synth.c"
         "${CMAKE_CURRENT_LIST_DIR}/external/lhdc-v5/lhdc_tables.c"
         PROPERTIES COMPILE_OPTIONS "-O3")
+    # Keep gain-table boundaries and fixed-point SNS arithmetic reproducible.
+    set_property(SOURCE
+        "${CMAKE_CURRENT_LIST_DIR}/external/lhdc-v5/lhdc_dec.c"
+        "${CMAKE_CURRENT_LIST_DIR}/external/lhdc-v5/lhdc_sns_synth.c"
+        APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 
 if(CONFIG_BT_A2DP_AAC_DECODER)

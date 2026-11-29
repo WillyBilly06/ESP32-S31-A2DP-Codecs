@@ -40,14 +40,6 @@
   #define LHDC_NOW_US() esp_timer_get_time()
 #endif
 
-/* 96k output level. MUST be 1.0: the IMDCT 1/M normalization (self-test-verified
- * == the exact 2/N formula) already yields the correct level, so a full-scale
- * source decodes to full scale. A >1.0 boost (was 1.10 for a subjective LDAC
- * level-match) pushes loud content — e.g. a near-0 dBFS test tone / frequency
- * generator — PAST full scale, where LHDC_OUT_SAMPLE hard-clips it → continuous
- * buzzy static. Not worth clipping for ~0.8 dB; system/phone volume covers it. */
-#define LHDC_96K_GAIN 1.0f
-
 /* One-shot decode trace: set to 1 by the wrapper at stream start; the decoder
  * logs the first frame's leading-section values, then self-clears. Diagnostic. */
 volatile int g_lhdc_trace = 0;
@@ -248,156 +240,82 @@ static lhdc_dec_ret_t lhdc_dec_parse_header(lhdc_decoder_t *dec,
     return LHDC_DEC_OK;
 }
 
-/*
- * Global-gain exponent e(gain_idx), reversed from GenerateGainTable /
- * EncGainByTable (PROJECT_CONTEXT §11). The encoder quantizes the whole
- * SNS-shaped spectrum by q[k] = round(spectrum[k] * 2^-e(gidx)); the decoder
- * dequantizes linearly: spectrum[k] = q[k] * 2^e(gidx).
- *
- * e(idx) is piecewise in the 512-entry gain table:
- *   idx <= split        : e = idx
- *   split < idx <= 503  : e = split + (idx-split)*slope
- *   idx > 503           : e = e(503) + (idx-504), clamped to 30
- * (split, slope) depend on frame length; for 48k/16-bit:
- *   split = (int)(((L-50)*(-0.017144) + 26.18) / 2.5)
- *   slope = (e_full - split) / (503 - split)   with e_full ~ 30
- */
-static float lhdc_dec_gain_exponent(int gain_idx, int enc_frame_len, int bit_depth)
+/* Gain is piecewise linear in log2 units. Frame length here is one
+ * channel's byte count, excluding the common two-byte frame header.
+ * The endpoint parameters describe the bitstream; they are not output trims.
+ * The gain curve and fixed-precision step definition are documented in
+ * tests/aosp17/README.md. The decoder remains self-contained; the reference
+ * encoder is a separate executable used by the black-box regression suite. */
+static float lhdc_dec_gain_exponent(int gain_idx, int channel_bytes,
+                                  int bit_depth, int sample_rate, int duration_ms)
 {
-    int L = enc_frame_len;
-#if defined(LHDC_HOST_BUILD)
-    { const char *ld = getenv("LHDC_LDIV"); if (ld) { int d = atoi(ld); if (d > 0) L = enc_frame_len / d; } }
-#endif
-    /* GenerateGainTable computes `split` differently per bit depth (verified from
-     * the encoder disassembly): 16-bit divides by 2.5 with consts -0.017144/26.18;
-     * 24-bit divides by 4 with consts -0.01705/26.20 (48k/44.1k). slope and the
-     * idx>503 tail are the same shape. */
-    int split;
-    if (bit_depth == 24) {
-        split = (int)(((L - 50) * (-0.01705f) + 26.20f) * 0.25f + 0.5f);   /* /4 -> *0.25 (exact) */
-    } else {
-        /* NOTE: kept as /2.5f, NOT *0.4f: 0.4f is not exactly representable and
-         * this feeds an integer `split` that must match the encoder bit-for-bit;
-         * a 1-ULP shift could flip split. Runs once per channel (~0% CPU). */
-        split = (int)(((L - 50) * (-0.017144f) + 26.18f) / 2.5f + 0.5f);  /* round */
-    }
-    if (split < 1) split = 1;
-    if (split > 30) split = 30;
-    /* 24-bit: cap split at 5. Our formula over-produces split for small frames
-     * (low bitrate): 256k/400k frames compute split=6, but the encoder uses ~5,
-     * so those frames decoded ~1.8x too LOUD (e = split + (gain-split)*slope, and
-     * a wrong split shifts the whole dequant scale). That made the volume jump
-     * with bitrate and pushed loud low-bitrate content toward the conceal
-     * threshold. Validated via real-encoder round-trip: at 400k, split 6->5 moves
-     * the level 519->267, matching 500k(split5)/900k(split4) at ~280. 500k/900k
-     * are already <=5 so they are unchanged. */
-    if (bit_depth == 24 && split > 5) split = 5;
-#if defined(LHDC_HOST_BUILD)
-    { const char *sp = getenv("LHDC_SPLIT"); if (sp) split = atoi(sp);
-      const char *c2 = getenv("LHDC_SPLITC2"); if (c2 && bit_depth == 24) {
-          split = (int)(((L - 50) * (-0.01705f) + (float)atof(c2)) * 0.25f + 0.5f);
-          if (split < 1) split = 1; if (split > 30) split = 30; } }
-#endif
-    /* slope = (e_full - split)/(503 - split) with e_full ~= 24.9. */
-    float e_full = 24.9f;
-#if defined(LHDC_HOST_BUILD)
-    { const char *ef = getenv("LHDC_EFULL"); if (ef) e_full = (float)atof(ef); }
-#endif
-    float slope = (503 > split) ? (e_full - split) / (503 - split) : 0.0f;
-
-    /* 24-bit: the sloped-region gain step is a near-CONSTANT ~0.0378/index, NOT
-     * the (e_full-split)/(503-split) curve. The curve over-slopes as `split`
-     * shrinks (high bitrate -> small split): at 96k 900k it gave slope 0.042 vs
-     * the true ~0.038, so the per-frame dequant scale was wrong whenever the
-     * encoder's global_gain swings frame-to-frame (e.g. a steady 50 Hz tone,
-     * gain alternating 31<->44). That mis-scale breaks MDCT TDAC cancellation
-     * and left a -36 dB amplitude-modulation comb at the 200 Hz frame rate
-     * (odd-harmonic sidebands) -- the "dirty/muffle, only at 96k" the user heard.
-     * 48k was clean only because its gains happened to be stable (slope unused).
-     * Calibrated against the real liblhdcv5.so encoder via round-trip over 96k
-     * 256/500/900k + 192k: 0.0378 nulls 500k/900k to -71/-61 dB (was -41/-36)
-     * with no regression at 256k/48k. (tools/lhdc_roundtrip, LHDC_SLOPE/EFULL.) */
-    if (bit_depth == 24) slope = 0.0378f;
-#if defined(LHDC_HOST_BUILD)
-    { const char *sl = getenv("LHDC_SLOPE"); if (sl) slope = (float)atof(sl); }
-#endif
-
-    float e;
-    if (gain_idx <= split) {
-        e = (float)gain_idx;
-    } else if (gain_idx <= 503) {
-        e = split + (gain_idx - split) * slope;
-    } else {
-        float e503 = split + (503 - split) * slope;
-        e = e503 + (gain_idx - 504);
-        if (e > 30.0f) e = 30.0f;
-    }
-    return e;
-}
-
-/* Per-rate output level normalization. 44.1k/48k (mdct_size 480) decode at unity,
- * but the reconstruction gain falls ~1/N^2 with the transform size N, so 96k
- * (mdct 960) came out ~12 dB quieter and 192k (mdct 1920) ~24 dB quieter than
- * 48k -- the volume DROPPED when switching to a higher sample rate. The old
- * LHDC_96K_GAIN=1.0 hack never corrected it. Restore a consistent level with
- * (mdct_size/480)^2 (480->x1, 960->x4, 1920->x16). Verified via the real-encoder
- * round-trip: brings 96k/192k to within <0.5 dB of 48k. */
-static float lhdc_dec_rate_norm(int mdct_size)
-{
-    float r = (float)mdct_size / 480.0f;
-#if defined(LHDC_HOST_BUILD)
-    { const char *e = getenv("LHDC_RATEPOW"); if (e) return powf(r, (float)atof(e)); }
-#endif
-    return r * r;
-}
-
-/* Per-config output level calibration toward VALUE-PRESERVING (0 dBFS in ->
- * 0 dBFS out) so every LHDC config — and thus every codec, since the standard
- * decoders are already value-preserving — plays at the same volume regardless
- * of sample rate / bit depth. Residual decode gain (after rate_norm) measured
- * via near-transparent multitone round-trip through the real encoder
- * (tools/lhdc_roundtrip busy=1 @900k, broadband RMS): 24-bit 48k +0.2, 96k +1.3,
- * 44.1k +1.3, 192k -0.8 dB; 16-bit ~+5.6 dB (its gain table was never calibrated
- * — the slope/split fixes were 24-bit only). These trims cancel it. NOTE:
- * approximate (signal-dependent within ~1-2 dB); host env LHDC_LEVELDB overrides
- * for re-calibration by ear. */
-static float lhdc_dec_level_cal(uint32_t sample_rate, int bit_depth)
-{
-    float db = 0.0f;
-    if (bit_depth >= 24) {
+    float endpoint = 30.0f;
+    int split = 1;
+    if (duration_ms == 5 || duration_ms == 10) {
+        /* Rows: <=48k/24, 96k/24, 192k/24, <=44.1k/16, 48k/16.
+         * Columns: log2 endpoint at channel lengths 50 and 625 bytes. */
+        static const float endpoints[][2] = {
+            {26.2f, 16.4f}, {25.7f, 20.75f}, {25.7f, 24.42f},
+            {26.15f, 16.42f}, {26.18f, 16.32f}
+        };
+        int row = -1;
         switch (sample_rate) {
-            case 44100:  db = -1.32f; break;
-            case 48000:  db = -0.21f; break;
-            case 96000:  db = -1.29f; break;
-            case 192000: db = +0.79f; break;
-            default:     db = 0.0f;   break;
+        case 8000: case 16000: case 24000: case 32000: case 44100:
+            row = bit_depth == 24 ? 0 : bit_depth == 16 ? 3 : -1;
+            break;
+        case 48000:
+            row = bit_depth == 24 ? 0 : bit_depth == 16 ? 4 : -1;
+            break;
+        case 96000:  if (bit_depth == 24) row = 1; break;
+        case 192000: if (bit_depth == 24) row = 2; break;
         }
-    } else {
-        db = -5.60f;   /* 16-bit (44.1/48k) */
+        if (row >= 0) {
+            float decrement = (endpoints[row][0] - endpoints[row][1]) / 575.0f;
+            endpoint = endpoints[row][0] - decrement * (float)(channel_bytes - 50);
+        }
+        if (bit_depth == 24) split = (int)(endpoint / 4.0f);
+        if (bit_depth == 16) split = (int)(endpoint / 2.5f);
     }
-#if defined(LHDC_HOST_BUILD)
-    { const char *e = getenv("LHDC_LEVELDB"); if (e) db = (float)atof(e); }
-#endif
-    return exp2f(db / 6.020599913f);   /* 10^(db/20) */
+    if (gain_idx <= split) return (float)gain_idx;
+    float slope = (endpoint - (float)split) / (float)(503 - split);
+    int ramp_index = gain_idx < 504 ? gain_idx : 504;
+    float exponent = (float)split + (float)(ramp_index - split) * slope;
+    if (gain_idx > 504) exponent += (float)(gain_idx - 504);
+    return exponent < 30.0f ? exponent : 30.0f;
 }
 
-/*
- * Inverse quantization (PROJECT_CONTEXT §11): linear dequant by the global gain
- * step. spectrum[k] = q[k] * 2^e(gain_idx). The SNS per-band shaping is undone
- * separately in lhdc_sns_synth_apply.
- */
-static LHDC_HOT void lhdc_dec_inverse_quantize(int32_t *quant, float *spectrum,
-                                       int num_coeffs,
-                                       const lhdc_dec_sns_params_t *sns,
-                                       int enc_frame_len, int bit_depth)
+/* Decode the quantizer's floating-point lattice. The rational curve yields
+ * a nonnegative binary32 code word, not the numerical value 2^exponent.
+ * Construct its exponent/significand arithmetically, without dependence
+ * on float/integer type punning.
+ * Inputs are constrained by the gain curve to [0,30]. The two reciprocals
+ * retain the quantizer's binary32 rounding, rather than an output trim. */
+static float lhdc_dec_gain_step(float exponent, int gain_index)
 {
-    /* step = 2^e with FRACTIONAL e -> exp2f (single precision), NOT ldexpf
-     * (which would truncate the fractional exponent and shift the level). */
-    float step = exp2f(lhdc_dec_gain_exponent(
-                           sns->global_gain, enc_frame_len, bit_depth));
-    for (int k = 0; k < num_coeffs; k++) {
-        spectrum[k] = (float)quant[k] * step;
-    }
+    if (exponent == (float)gain_index) return ldexpf(1.0f, gain_index);
+    float fraction = exponent - floorf(exponent);
+    float numerator = 27.728024f;
+    float denominator = 4.8425255f - fraction;
+    float lattice = exponent + 121.274055f;
+    lattice += numerator / denominator;
+    lattice -= 1.4901291f * fraction;
+    uint32_t word = (uint32_t)ldexpf(lattice, 23);
+    int power = (int)(word / UINT32_C(8388608)) - 127;
+    uint32_t mantissa = word % UINT32_C(8388608);
+    float significand = 1.0f + ldexpf((float)mantissa, -23);
+    float step = ldexpf(significand, power);
+    float quantizer = 1.0f / step;
+    return 1.0f / quantizer;
+}
+
+static LHDC_HOT void lhdc_dec_inverse_quantize(int32_t *quant, float *spectrum,
+        int num_coeffs, const lhdc_dec_sns_params_t *sns,
+        int channel_bytes, int bit_depth, int sample_rate, int duration_ms)
+{
+    float exponent = lhdc_dec_gain_exponent(sns->global_gain, channel_bytes,
+                                          bit_depth, sample_rate, duration_ms);
+    float step = lhdc_dec_gain_step(exponent, sns->global_gain);
+    for (int k = 0; k < num_coeffs; k++) spectrum[k] = (float)quant[k] * step;
 }
 
 /*
@@ -438,7 +356,7 @@ static LHDC_HOT void lhdc_dec_overlap_add(lhdc_decoder_t *dec, float *pcm_out,
  * FAC moving-average window 1 (stream-2 window = win1*8). Validated 24/24
  * across configs: win1 = payload/2 for high-bitrate frames (resid field == 4,
  * i.e. enc_frame_len >= 160), else payload/4. `enc_frame_len` here is the
- * per-frame payload byte count (hdr->frame_bytes).
+ * per-channel payload byte count (excludes the common header).
  */
 static int lhdc_dec_ma_window(uint32_t sample_rate, int enc_frame_len)
 {
@@ -575,6 +493,12 @@ static lhdc_dec_ret_t lhdc_dec_decode_channel(lhdc_decoder_t *dec,
     int ch0_bytes = enc_frame_len / n_ch;
     int ch_start = channel * ch0_bytes;
     int ch_bytes = (channel + 1 < n_ch) ? ch0_bytes : (enc_frame_len - ch_start);
+    if (mdct_size == 480) {
+        int bitrate=ch_bytes*8000/hdr->frame_duration_ms;
+        band_cfg=&lhdc_band_cfgs[bitrate>119999 ? LHDC_BAND_CFG_480_HR :
+                               bitrate>95999 ? LHDC_BAND_CFG_480 : LHDC_BAND_CFG_480_LB];
+        num_sfb=band_cfg->num_sfb;
+    }
 #if defined(LHDC_HOST_BUILD)
     /* Override ch1's start byte to probe the real (possibly unequal) split. */
     if (channel == 1) { const char *e = getenv("LHDC_CH1_START");
@@ -655,7 +579,7 @@ static lhdc_dec_ret_t lhdc_dec_decode_channel(lhdc_decoder_t *dec,
      *   resid=0 for everything <=312 (48k/96k br6, 44.1k br5).
      * The break is between 312 (resid=0) and 326 (resid=4), so threshold 320.
      * The old >=400 wrongly gave resid=0 for 44.1k br6 (326), desyncing it. */
-    int resid_bits = (enc_frame_len >= 320) ? 4 : 0;
+    int resid_bits = (ch_bytes >= 160) ? 4 : 0;
 #if defined(LHDC_HOST_BUILD)
     { const char *e = getenv("LHDC_RESID"); if (e) resid_bits = atoi(e); }
 #endif
@@ -826,26 +750,10 @@ static lhdc_dec_ret_t lhdc_dec_decode_channel(lhdc_decoder_t *dec,
 #endif
         {
             int fr = fac_bytes - best_delta; if (fr < 0) fr = 0;
-            int64_t pk = lhdc_dec_mant_plane(coeff, qs, cnt, pl, total_bits,
+            (void)lhdc_dec_mant_plane(coeff, qs, cnt, pl, total_bits,
                                              fac_start_bit + fr * 8, pred_mode, resid_val);
-            /* The 2-vs-3-byte arith-stop gap can be mispicked on dense/high-bitrate
-             * frames; the wrong start desyncs the shift predictor and |M| overshoots
-             * 24-bit full scale by 2-11x (heard as the loud-pop/conceal garble at
-             * 900 kbps). A correctly decoded frame can't exceed full scale, so if it
-             * does, retry the OTHER gap and keep whichever stays in range. Only the
-             * (~10% at high bitrate) bad frames pay the extra pass. */
-            if (forced < 0 && pk > 8388607) {
-                int other = (best_delta == 2) ? 3 : 2;
-                int fr2 = fac_bytes - other; if (fr2 < 0) fr2 = 0;
-                int64_t pk2 = lhdc_dec_mant_plane(coeff, qs, cnt, pl, total_bits,
-                                                  fac_start_bit + fr2 * 8, pred_mode, resid_val);
-                if (pk2 >= pk) {   /* other no better -> restore the range-rule result */
-                    (void)lhdc_dec_mant_plane(coeff, qs, cnt, pl, total_bits,
-                                              fac_start_bit + fr * 8, pred_mode, resid_val);
-                } else {
-                    best_delta = other;   /* qs already holds the better result */
-                }
-            }
+
+
         }
         for (int k = cnt; k < num_coeffs; k++) qs[k] = 0;
 #if defined(LHDC_HOST_BUILD)
@@ -900,7 +808,7 @@ static lhdc_dec_ret_t lhdc_dec_decode_channel(lhdc_decoder_t *dec,
     int bit_depth = (int)dec->config.bit_depth;
     lhdc_dec_inverse_quantize(dec->quant_spectrum,
                                dec->mdct_in, num_coeffs,
-                               &dec->sns_params, enc_frame_len, bit_depth);
+                               &dec->sns_params, ch_bytes, bit_depth, hdr->sample_rate, hdr->frame_duration_ms);
     if (g_lhdc_trace > 0) {
         int qmax = 0; float qsum = 0.0f; float dmax = 0;
         for (int k = 0; k < num_coeffs; k++) {
@@ -919,7 +827,7 @@ static lhdc_dec_ret_t lhdc_dec_decode_channel(lhdc_decoder_t *dec,
         }
         ESP_LOGI("LHDCV5_DEC", "ch%d dequant: gain=%d e=%.2f qmean=%.3f specmax=%.1f peakbin=%d | q[8..12]=%d %d %d %d %d",
                  channel, (int)dec->sns_params.global_gain,
-                 lhdc_dec_gain_exponent(dec->sns_params.global_gain, enc_frame_len, bit_depth),
+                 lhdc_dec_gain_exponent(dec->sns_params.global_gain,ch_bytes,bit_depth,hdr->sample_rate,hdr->frame_duration_ms),
                  qsum / num_coeffs, dmax, pk,
                  (int)dec->quant_spectrum[8], (int)dec->quant_spectrum[9],
                  (int)dec->quant_spectrum[10], (int)dec->quant_spectrum[11],
@@ -1040,73 +948,11 @@ static lhdc_dec_ret_t lhdc_dec_decode_channel(lhdc_decoder_t *dec,
     return LHDC_DEC_OK;
 }
 
-/* Decode a channel, auto-correcting the descramble selector. The byte[8]&1
- * selector is right for most frames but wrong for a minority, desyncing that
- * channel's FAC into a huge spectrum (the 900k dense-channel garble / stutter).
- * Detection uses g_lhdc_chan_specmax — the peak of the post-SNS spectrum, which
- * is computed BEFORE the IMDCT/overlap-add and so is independent of the overlap
- * history (a post-overlap time peak is context-dependent and makes the selector
- * decision cascade across frames). Decode with the auto selector; if the spectrum
- * is in range keep it, else re-decode with the flipped selector and keep whichever
- * is valid with the smaller spectral peak. Only bad frames pay the extra pass.
- * decode_channel mutates overlap_buf via overlap-add, so the prior-frame overlap
- * is snapshotted and restored before each re-decode. */
-/* Peak |sample| of a decoded channel (post overlap-add) in the internal scale. */
-static float lhdc_chan_peak(const float *pcm, int n)
-{
-    float pk = 0.0f;
-    for (int i = 0; i < n; i++) { float a = pcm[i] < 0 ? -pcm[i] : pcm[i]; if (a > pk) pk = a; }
-    return pk;
-}
-
+/* AOSP encryption selector and FAC stop rule are deterministic. */
 static lhdc_dec_ret_t lhdc_dec_decode_channel_autosel(lhdc_decoder_t *dec,
-                                                       int channel, float *pcm_out)
+        int channel,float *pcm_out)
 {
-    /* Desync detector = the same condition the frame conceal uses, per channel:
-     * |pcm|*sc > 2*clip_lim  ->  |pcm| > 2*clip_lim/sc. Measured AFTER overlap-add
-     * (matches what the listener hears). The overlap is restored before each retry
-     * so the decision uses the true prior-frame context (no cascade). */
-    int bd = (int)dec->config.bit_depth;
-    float sc = ldexpf(1.0f, bd - 23) * lhdc_dec_rate_norm(dec->band_cfg ? dec->band_cfg->mdct_size : 480)
-             * lhdc_dec_level_cal(dec->header.sample_rate, bd);
-    float clip_lim = (bd == 16) ? 32767.0f : (bd == 24) ? 8388607.0f : 2147483647.0f;
-    const float PEAK_LIMIT = 2.0f * clip_lim / sc;
-    int samples = dec->header.samples_per_channel;
-    int n_ch = (dec->header.channels < 1) ? 1 : dec->header.channels;
-    int ch0_bytes = dec->header.frame_bytes / n_ch;
-    int ch_start = channel * ch0_bytes;
-    int auto_sel = (ch_start + 8 < (int)sizeof(dec->payload_buf))
-                 ? (dec->payload_buf[ch_start + 8] & 1) : 0;
-
-    /* Snapshot the prior-frame overlap (was a 3.8 KB .bss; now the rate-sized
-     * ov_save buffer carved from the workspace, so it frees with the decoder).
-     * overlap_buf holds H = alloc_mdct_size/2 floats; cap to that. */
-    int ov_n = samples;
-    int ov_cap = dec->alloc_mdct_size / 2;
-    if (ov_n > ov_cap) ov_n = ov_cap;
-    float *s_ov_save = dec->ov_save;
-    for (int i = 0; i < ov_n; i++) s_ov_save[i] = dec->overlap_buf[channel][i];
-
-    lhdc_dec_ret_t r0 = lhdc_dec_decode_channel(dec, channel, pcm_out, -1);
-    float p0 = (r0 == LHDC_DEC_OK) ? lhdc_chan_peak(pcm_out, samples) : 3.0e30f;
-    if (r0 == LHDC_DEC_OK && p0 <= PEAK_LIMIT) return r0;   /* clean — common path */
-
-    /* Suspect a wrong selector: try the flipped one from the saved overlap. */
-    for (int i = 0; i < ov_n; i++) dec->overlap_buf[channel][i] = s_ov_save[i];
-    lhdc_dec_ret_t r1 = lhdc_dec_decode_channel(dec, channel, pcm_out, auto_sel ^ 1);
-    float p1 = (r1 == LHDC_DEC_OK) ? lhdc_chan_peak(pcm_out, samples) : 3.0e30f;
-#if defined(LHDC_HOST_BUILD)
-    if (getenv("LHDC_SELLOG"))
-        printf("[SELLOG] ch%d auto_sel=%d r0=%d p0=%.0f r1=%d p1=%.0f limit=%.0f -> %s\n",
-               channel, auto_sel, r0, p0, r1, p1, PEAK_LIMIT,
-               (r1 == LHDC_DEC_OK && p1 < p0) ? "FLIP" : "keep-auto");
-#endif
-
-    if (r1 == LHDC_DEC_OK && p1 < p0) return r1;            /* flipped is better (pcm_out holds it) */
-
-    /* Keep the auto result: restore overlap, re-decode with the auto selector. */
-    for (int i = 0; i < ov_n; i++) dec->overlap_buf[channel][i] = s_ov_save[i];
-    return lhdc_dec_decode_channel(dec, channel, pcm_out, auto_sel);
+    return lhdc_dec_decode_channel(dec,channel,pcm_out,-1);
 }
 
 /* Public API */
@@ -1301,12 +1147,10 @@ lhdc_dec_ret_t lhdc_dec_decode_frame(
         }
     }
 
-    /* Output scale: the encoder works in a fixed 24-bit internal scale; combined
-     * with the IMDCT/overlap reconstruction gain of 2 the total is
-     * 2^(bit_depth-23). Brings output to the original level and keeps 16/24-bit
-     * levels equal. */
-    float sc = ldexpf(1.0f, out_bit_depth - 23) * lhdc_dec_rate_norm(mdct_size)
-             * lhdc_dec_level_cal(dec->header.sample_rate, (int)dec->header.bit_depth);
+    /* The inverse transform contributes 1/H, where H=N/2. The encoded
+     * domain uses signed-31-bit units. Container promotion therefore gives
+     * H * 2^(out_bit_depth-31), independent of the source resolution. */
+    float sc = ldexpf((float)samples_per_ch, out_bit_depth - 31);
     float clip_lim = (bytes_per_sample == 2) ? 32767.0f
                    : (bytes_per_sample == 3) ? 8388607.0f : 2147483647.0f;
 
@@ -1356,7 +1200,7 @@ lhdc_dec_ret_t lhdc_dec_decode_frame(
     /* Interleave to output (l/r already include the bit-depth scale `sc`). */
     #define LHDC_OUT_SAMPLE(dst, fval, lo, hi) do { \
         float _s = (fval); if (_s > (hi)) _s = (hi); if (_s < (lo)) _s = (lo); \
-        (dst) = (int32_t)_s; } while (0)
+        (dst) = !isfinite(_s) ? 0 : (_s >= 0x1p31f ? INT32_MAX : (_s <= -0x1p31f ? INT32_MIN : (int32_t)_s)); } while (0)
     for (int n = 0; n < samples_per_ch; n++) {
         float l, r;
         if (conceal)        { l = r = 0.0f; }
