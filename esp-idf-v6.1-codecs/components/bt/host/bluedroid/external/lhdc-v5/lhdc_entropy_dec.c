@@ -234,8 +234,12 @@ static LHDC_HOT int rice_read_quotient(const uint8_t *s2, int n, int *jp)
  * after the consumed symbols is available directly. Result is bit-identical to
  * the array path but ~4x fewer symbol decodes (fixes the real-time stutter).
  */
-typedef struct { fac_dec_t *d; fac_model_t *m; int has; int val; int save_p; uint32_t save_range; int used; } s2_stream_t;
+typedef struct { fac_dec_t *d; fac_model_t *m; int has; int val; int save_p; uint32_t save_range; int used; int limit; int error; } s2_stream_t;
 static int s2_peek(s2_stream_t *s) {
+    if(s->error) return 0;
+    if(!s->has && (s->used>=s->limit || s->d->p>s->d->len+3)) {
+        s->error=1;return 0;
+    }
     if (!s->has) { s->save_p = s->d->p; s->save_range = s->d->range;
                    s->val = fac_decode(s->d, s->m); s->has = 1; }
     return s->val;
@@ -248,6 +252,7 @@ static int rice_read_quotient_s(s2_stream_t *s)
         uint32_t low = 0;
         int shift = 0;
         while (s2_peek(s) == 2) {
+            if(shift>=30) {s->error=1;return 0;}
             s2_consume(s);
             int b1 = s2_peek(s); s2_consume(s);
             int b0 = s2_peek(s); s2_consume(s);
@@ -255,9 +260,9 @@ static int rice_read_quotient_s(s2_stream_t *s)
             shift += 2;
         }
         int ones = 0;
-        while (s2_peek(s) == 1) { ones++; s2_consume(s); }
+        while (s2_peek(s) == 1) { if(++ones>2){s->error=1;return 0;} s2_consume(s); }
         if (s2_peek(s) == 0) s2_consume(s);
-        return (int)(low | ((uint32_t)(ones + 1) << shift));
+        uint64_t value=(uint64_t)low|((uint64_t)(ones+1)<<shift); if(value>INT32_MAX){s->error=1;return 0;} return (int)value;
     }
     int ones = 0;
     while (ones < 3 && s2_peek(s) == 1) { ones++; s2_consume(s); }
@@ -282,10 +287,10 @@ static void rice_decode_coeffs_used_od(const uint8_t *s1, s2_stream_t *s,
     for (int i = 0; i < count; i++) {
         int sv = s1[i];
         if (i <= pivot2) {
-            if (sv == 2) { int q = rice_read_quotient_s(s); coeff[i] = q + 2; }
+            if (sv == 2) { int q=rice_read_quotient_s(s); if(q>INT32_MAX-2){s->error=1;return;} coeff[i]=q+2; }
             else         { coeff[i] = sv; }
         } else {
-            int q = rice_read_quotient_s(s); coeff[i] = (q << 1) | sv;
+            int q=rice_read_quotient_s(s); if(q>INT32_MAX/2){s->error=1;return;} coeff[i]=(q<<1)|sv;
         }
     }
     if (s2_used) *s2_used = s->used;
@@ -384,46 +389,17 @@ lhdc_dec_ret_t lhdc_entropy_decode_spectrum_ex2(int32_t *quant_spectrum,
     fac_dec_t d_after_s1 = d;   /* snapshot: byte-pos pass resumes here, no s1 re-decode */
 
     fac_model_init(pm2, FAC_FQ2, ma_win2 > 0 ? ma_win2 : 256);
-    int s2len = 0;
-    int s2cap = scratch_s2_cap;
-    /* The Rice inverse never needs > ~2 pass-2 symbols per coeff; 2*count is a safe
-     * ceiling (verified: capping here vs decoding to end-of-input does not change
-     * the decoded result on the full stress corpus). Saves ~1/3 of entropy time. */
-    int lazy_cap = (count * 2 < s2cap) ? count * 2 : s2cap;
-    while (s2len < lazy_cap && d.p <= d.len) s2[s2len++] = (uint8_t)fac_decode(&d, pm2);
-
-#if defined(LHDC_HOST_BUILD)
-    { extern volatile int g_lhdc_trace;
-      if (g_lhdc_trace > 0) {
-        printf("[ENT] count=%d split=%d ma_win1=%d ma_win2=%d nb=%d s2len=%d\n",
-               count, split, ma_win1, ma_win2, nb, s2len);
-        printf("[ENT] s1full:");
-        for (int i = 0; i < count; i++) printf(" %d", s1[i]);
-        printf("\n[ENT] s2full:");
-        for (int i = 0; i < s2len && i < 400; i++) printf(" %d", s2[i]);
-        printf("\n");
-      } }
-#endif
-
-    memset(quant_spectrum, 0, num_coeffs * sizeof(int32_t));
-    int s2_used = 0;
-    rice_decode_coeffs_used(s1, s2, s2len, count, split, quant_spectrum, &s2_used);
-
-    if (fac_bytes_out) {
-        fac_dec_t d2 = d_after_s1;   /* resume right after s1 (deterministic: same as
-                                      * re-decoding count s1 symbols from the start) */
-        fac_model_init(pm2, FAC_FQ2, ma_win2 > 0 ? ma_win2 : 256);
-        for (int i = 0; i < s2_used; i++) (void)fac_decode(&d2, pm2);
-        int consumed = d2.p;
-        if (consumed < 0) consumed = 0;
-        *fac_bytes_out = consumed;            /* raw bytes pulled */
-        g_fac_final_range = d2.range;         /* leftover rule applied in lhdc_dec.c */
-#if defined(LHDC_HOST_BUILD)
-        if (getenv("LHDC_LEFTOVER_LOG"))
-            printf("[LEFTOVER] consumed=%d range=%08x s2_used=%d rule=%d\n",
-                   consumed, d2.range, s2_used, (d2.range <= 0x2000000u) ? 2 : 3);
-#endif
-    }
+    (void)s2;(void)scratch_s2_cap;(void)d_after_s1;
+    /* A signed-32-bit quotient needs at most 15 continuation triplets,
+     * termination and an optional low bit: 48 symbols per coefficient bounds
+     * malformed work without truncating the variable-length stream at 2*count. */
+    s2_stream_t stream={.d=&d,.m=pm2,.limit=count*48};
+    int used=0,consumed=0;uint32_t range=0;
+    memset(quant_spectrum,0,num_coeffs*sizeof(int32_t));
+    rice_decode_coeffs_used_od(s1,&stream,count,split,quant_spectrum,&used,&consumed,&range);
+    if(stream.error)return LHDC_DEC_BITSTREAM_ERROR;
+    if(fac_bytes_out)*fac_bytes_out=consumed;
+    g_fac_final_range=range;
     return LHDC_DEC_OK;
 }
 
